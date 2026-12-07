@@ -9,6 +9,7 @@
 // Order matters and is the order of the contract:
 //   1. signed in                      → 401 unauthorized
 //   2. Pro (Clerk feature "tutor")    → 402 pro-required
+//      ...unless NEXT_PUBLIC_PRO_MODE=test, which skips step 2 only (lib/pro-mode.ts)
 //   3. body shape                     → 400 invalid-body
 //   4. the game, read with the CALLER's token (players and spectators alike)
 //                                     → 404 game-not-found
@@ -22,11 +23,12 @@ import { z } from "zod";
 import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
 import { TUTOR_FEATURE } from "@/lib/constants";
+import { proBypassEnabled } from "@/lib/pro-mode";
 import { getAuthToken } from "@/lib/convex-server";
 import type { GameView } from "@/lib/types";
 import { fenAtPly } from "./system";
 import type { LanguageModel } from "ai";
-import { describeGatewayCredential, resolveGatewayModel } from "./model";
+import { describeTutorCredential, resolveTutorModel } from "./model";
 
 /**
  * The body the panel posts. `messages` is checked only for shape here — the route
@@ -49,7 +51,7 @@ export type TutorBody = z.infer<typeof tutorBodySchema>;
 
 export interface TutorGuardOk {
   ok: true;
-  /** The gateway model with its credential already attached. */
+  /** The configured provider's model, with its credential already attached. */
   model: LanguageModel;
   view: GameView;
   /** FEN at the ply in view, replayed server-side from `game.moves`. */
@@ -87,7 +89,8 @@ export async function guardTutorRequest(request: Request): Promise<TutorGuardRes
   // learn the difference between "not signed in" and "that body is malformed".
   const { userId, has } = await auth();
   if (userId === null) return fail(401, "unauthorized");
-  if (!has({ feature: TUTOR_FEATURE })) return fail(402, "pro-required");
+  // NEXT_PUBLIC_PRO_MODE=test skips the entitlement, never the identity above.
+  if (!proBypassEnabled() && !has({ feature: TUTOR_FEATURE })) return fail(402, "pro-required");
 
   // 3. The schema bounds the NUMBER of messages (80) but each element is
   // `z.unknown()`, and neither `safeValidateUIMessages` nor `convertToModelMessages`
@@ -127,11 +130,12 @@ export async function guardTutorRequest(request: Request): Promise<TutorGuardRes
   if (fen === null) return fail(409, "position-unavailable");
 
   // 6. No credential means no answer is possible; say so before spending a turn.
-  // The credential is resolved from this request (Vercel's OIDC header), the runtime
-  // context or the environment, and the model carries it explicitly (see model.ts).
-  const model = resolveGatewayModel(request.headers);
+  // Only the provider named by AI_PROVIDER is consulted (see model.ts): on `gemini`
+  // that is the Google key, on `gateway` the OIDC token from this request, the
+  // runtime context or the environment, carried explicitly by the model.
+  const model = resolveTutorModel(request.headers);
   if (model === null) {
-    console.warn("[tutor] no gateway credential", describeGatewayCredential(request.headers));
+    console.warn("[tutor] no model credential", describeTutorCredential(request.headers));
     return fail(503, "tutor-unavailable");
   }
 

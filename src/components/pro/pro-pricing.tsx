@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { buttonVariants } from "@/components/ui/button";
 import { clearTutorReturn, readTutorReturn, useTutorAccess } from "@/components/tutor/access";
 import { useClerkAppearance } from "@/lib/clerk-appearance";
+import { proBypassEnabled } from "@/lib/pro-mode";
 import { cn, focusRing } from "@/lib/ui";
 import "./pro.css";
 
@@ -36,6 +37,40 @@ function PricingSkeleton() {
 
 export function ProPricing() {
   const appearance = useClerkAppearance();
+  // NEXT_PUBLIC_PRO_MODE=test: there is nothing to sell, and a `<PricingTable/>` with
+  // no plans configured renders an empty well that reads as a broken page. Say what
+  // is actually true instead.
+  const bypassed = proBypassEnabled();
+
+  if (bypassed) {
+    return (
+      <Section id="plans" padding="none" className="scroll-mt-20 py-8 sm:py-12">
+        <Display level={3} as="h2">
+          What it costs.
+        </Display>
+        <div
+          data-slot="pricing-well"
+          className="mt-8 rounded-2xl border border-border bg-card p-4 sm:p-6"
+        >
+          <p className="text-[15px] leading-relaxed text-foreground">
+            <strong className="font-semibold">Test mode.</strong> Billing is bypassed —
+            the tutor is unlocked for everyone signed in, with no plan and no checkout.
+          </p>
+          <p className="mt-2 max-w-[60ch] text-[13px] leading-relaxed text-muted-foreground">
+            Set <code>NEXT_PUBLIC_PRO_MODE=live</code> to put the Clerk billing gate back
+            and show real plans here. It is ignored on a live Clerk instance either way.
+          </p>
+          <Link
+            prefetch={false}
+            href="/play"
+            className={cn(buttonVariants({ size: "lg" }), "mt-5 min-h-11", focusRing)}
+          >
+            Find a match
+          </Link>
+        </div>
+      </Section>
+    );
+  }
 
   return (
     <Section id="plans" padding="none" className="scroll-mt-20 py-8 sm:py-12">

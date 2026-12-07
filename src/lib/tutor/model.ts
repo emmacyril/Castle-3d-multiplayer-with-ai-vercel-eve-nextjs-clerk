@@ -1,61 +1,72 @@
 // src/lib/tutor/model.ts
 // The tutor's model id and the gateway credential check (docs/PRO_TUTOR.md §5.6).
 //
-// Model strings that look like "<provider>/<model>" are routed by the AI SDK through
-// the Vercel AI Gateway — the same path `agent/agent.ts:8-12` and
-// `src/app/api/ai/_lib/eve-agent.ts:23` already use. There is no provider package to
-// import and no client to construct; the credential is read from the environment.
+// Which provider answers is decided by AI_PROVIDER (src/lib/ai/provider.ts), and the
+// two branches never fall through to one another:
 //
-// ---------------------------------------------------------------- catalogue evidence
-// Read live on 2026-09-11 from the public catalogue:
-//   curl -s https://ai-gateway.vercel.sh/v1/models   →  200, 371 models.
-// The Anthropic ids it listed, in full:
-//   claude-3-haiku, claude-fable-5, claude-fable-5.1, claude-haiku-4.5,
-//   claude-opus-4, claude-opus-4.5, claude-opus-4.6, claude-opus-4.7,
-//   claude-opus-4.8, claude-opus-4.8-fast, claude-opus-5, claude-opus-5-fast,
-//   claude-sonnet-4, claude-sonnet-4.5, claude-sonnet-4.6, claude-sonnet-5
-// Newest Sonnet-class: `anthropic/claude-sonnet-5` ("Claude Sonnet 5", released
-// 2026-06-29, 1 M context, 128 k max output, tags include `tool-use` and
-// `reasoning` — the tutor's loop needs tool-use, and nothing else here is optional).
-// Sonnet rather than Haiku because the tutor reads an engine's lines and explains a
-// position in prose; the opponent's move choice (Haiku 4.5) is a different job with
-// a 3 s budget, and it keeps its own id.
+//   gemini   → Google's endpoint direct, via src/lib/ai/gemini.ts.
+//              Credential: GOOGLE_GENERATIVE_AI_API_KEY.
+//   gateway  → the Vercel AI Gateway. Credential: AI_GATEWAY_API_KEY, or the
+//              VERCEL_OIDC_TOKEN whose awkward resolution is most of this file.
+//
+// Whichever is selected, a missing credential is reported BEFORE the quota is
+// charged, so the route answers 503 instead of spending one of the game's 40 turns
+// on a request that could never reach a model.
 import { createGateway, type LanguageModel } from "ai";
 import { getContext } from "@vercel/oidc";
-export const TUTOR_MODEL_ID = "anthropic/claude-sonnet-5";
+import {
+  GEMINI_GATEWAY_MODEL_ID,
+  GEMINI_MODEL_ID,
+  GEMINI_PREVIOUS_MODEL_ID,
+  geminiDirectModel,
+  googleCredentialPresent,
+} from "@/lib/ai/gemini";
+import { aiProvider, usingGemini } from "@/lib/ai/provider";
+
+/** The id sent to the configured provider — native for Google, prefixed for the gateway. */
+export const TUTOR_MODEL_ID = GEMINI_GATEWAY_MODEL_ID;
+
+/** The same model as the direct Google endpoint names it. */
+export const TUTOR_DIRECT_MODEL_ID = GEMINI_MODEL_ID;
 
 /**
- * Fallback if the catalogue is ever unreadable: the id the opponent already uses.
- * Nothing reads this today — it is here so the next person can see what the fallback
- * was meant to be without re-reading the brief.
+ * Fallback if the catalogue is ever unreadable: the Gemini generation before this
+ * one. Nothing reads this today — it is here so the next person can see what the
+ * fallback was meant to be without re-reading the brief.
  */
-export const TUTOR_FALLBACK_MODEL_ID = "anthropic/claude-haiku-4.5";
+export const TUTOR_FALLBACK_MODEL_ID = GEMINI_PREVIOUS_MODEL_ID;
 
 /**
- * The gateway's two credentials, in the order the AI SDK resolves them: an explicit
- * API key, or the Vercel OIDC token that `vercel env pull` writes into `.env.local`
- * and that Vercel injects in production.
+ * Whether the CONFIGURED provider has a usable credential. Only that provider is
+ * consulted: with AI_PROVIDER=gemini a gateway token sitting in the environment is
+ * irrelevant and must not make this return true.
  *
- * Checked BEFORE the quota is charged, so a deployment with no credential answers
- * 503 `tutor-unavailable` instead of spending one of the game's 40 turns on a
- * request that could never reach a model.
- *
- * An OIDC token that has EXPIRED counts as no credential. It is worth the few lines:
- * `vercel env pull` writes a token that lasts hours, so a `.env.local` left over from
- * yesterday is the ordinary case, and the gateway's answer to it ("authentication
- * failed") would otherwise arrive halfway through a stream — the member would see
- * "the tutor did not answer" and retry forever, having been charged each time.
+ * An OIDC token that has EXPIRED counts as no credential on the gateway branch. It
+ * is worth the few lines: `vercel env pull` writes a token that lasts hours, so a
+ * `.env.local` left over from yesterday is the ordinary case, and the gateway's
+ * answer to it ("authentication failed") would otherwise arrive halfway through a
+ * stream — the member would see "the tutor did not answer" and retry forever,
+ * having been charged each time.
  */
-export function gatewayCredentialPresent(requestHeaders?: Headers): boolean {
+export function tutorCredentialPresent(requestHeaders?: Headers): boolean {
+  if (usingGemini()) return googleCredentialPresent();
   if (hasValue(process.env.AI_GATEWAY_API_KEY)) return true;
   const oidc = resolveOidcToken(requestHeaders);
   return hasValue(oidc) && !isExpiredJwt(oidc);
 }
 
-/** Where the credential was (not) found; booleans only, safe to log. */
-export function describeGatewayCredential(requestHeaders?: Headers): Record<string, boolean> {
+/**
+ * Where the credential was (not) found; safe to log. `provider` is first because it
+ * is the field that explains the rest: with `gemini` selected, every gateway flag
+ * below is noise.
+ */
+export function describeTutorCredential(
+  requestHeaders?: Headers,
+): Record<string, boolean | string> {
   const ctx = getContext();
   return {
+    provider: aiProvider(),
+    googleApiKey: googleCredentialPresent(),
     apiKey: hasValue(process.env.AI_GATEWAY_API_KEY),
     requestHeader: hasValue(requestHeaders?.get(OIDC_HEADER) ?? undefined),
     contextHeaders: ctx.headers !== undefined,
@@ -127,16 +138,23 @@ export function isExpiredJwt(token: string, now: number = Date.now()): boolean {
 }
 
 /**
- * The model the route streams from, with the credential resolved HERE rather than
- * left to the provider. With `AI_GATEWAY_API_KEY` the plain id string is enough (the
- * SDK reads the key). On the OIDC path the provider would call `getVercelOidcToken()`,
- * which reads the runtime request context — empty in this deployment's route
- * handlers even though the token rides in on the request itself — so the token found
- * by `resolveOidcToken` is handed to `createGateway({ apiKey })` explicitly. The
- * gateway accepts an OIDC token there (verified 2026-09-11: a local token as `apiKey`
- * answered "ok"). Returns null when there is no usable credential at all.
+ * The model the route streams from, or null when the configured provider has no
+ * usable credential.
+ *
+ * On the gemini branch the AI SDK talks to Google directly; no gateway is involved.
+ *
+ * On the gateway branch the credential is resolved HERE rather than left to the
+ * provider. With `AI_GATEWAY_API_KEY` the plain id string is enough (the SDK reads
+ * the key). On the OIDC path the provider would call `getVercelOidcToken()`, which
+ * reads the runtime request context — empty in this deployment's route handlers even
+ * though the token rides in on the request itself — so the token found by
+ * `resolveOidcToken` is handed to `createGateway({ apiKey })` explicitly. The gateway
+ * accepts an OIDC token there (verified 2026-09-11: a local token as `apiKey`
+ * answered "ok").
  */
-export function resolveGatewayModel(requestHeaders?: Headers): LanguageModel | null {
+export function resolveTutorModel(requestHeaders?: Headers): LanguageModel | null {
+  // Selected provider only — never a cross-provider fallback.
+  if (usingGemini()) return geminiDirectModel();
   if (hasValue(process.env.AI_GATEWAY_API_KEY)) return TUTOR_MODEL_ID;
   const oidc = resolveOidcToken(requestHeaders);
   if (!hasValue(oidc) || isExpiredJwt(oidc)) return null;

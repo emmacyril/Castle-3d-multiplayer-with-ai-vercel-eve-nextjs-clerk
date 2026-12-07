@@ -15,12 +15,25 @@
 import { Client, ClientError } from "eve/client";
 import type { MessageResponse, MessageStreamEvent, SendTurnOptions } from "eve/client";
 import { generateText, Output } from "ai";
+import type { LanguageModel } from "ai";
 import type { z } from "zod";
+import { GEMINI_GATEWAY_MODEL_ID, geminiDirectModel } from "@/lib/ai/gemini";
+import { usingGemini } from "@/lib/ai/provider";
 
 /** Basic-auth username shared with `agent/channels/eve.ts`. */
 export const EVE_BASIC_USERNAME = "chess-server";
 /** Gateway id — same model as `agent/agent.ts`, used by the no-eve fallback. */
-export const FALLBACK_MODEL_ID = "anthropic/claude-haiku-4.5";
+export const FALLBACK_MODEL_ID = GEMINI_GATEWAY_MODEL_ID;
+
+/**
+ * The no-eve fallback's model, for whichever provider AI_PROVIDER selects. Returns
+ * null on the gemini branch when no Google key is configured — the caller then has
+ * no model at all and the route drops to Stockfish, which is the correct outcome and
+ * better than silently billing the gateway instead.
+ */
+export function fallbackModel(): LanguageModel | null {
+  return usingGemini() ? geminiDirectModel() : FALLBACK_MODEL_ID;
+}
 
 /** Exactly what `SendTurnOptions.clientContext` accepts (eve's readonly JsonObject). */
 type EveClientContext = NonNullable<SendTurnOptions["clientContext"]>;
@@ -265,9 +278,11 @@ export async function runDirectTurn<T>(
   schema: z.ZodType<T>,
   input: { system: string; prompt: string; budgetMs: number; signal?: AbortSignal },
 ): Promise<{ data: T | null; failure: string | null }> {
+  const model = fallbackModel();
+  if (model === null) return { data: null, failure: "no-model-credential" };
   try {
     const result = await generateText({
-      model: FALLBACK_MODEL_ID,
+      model,
       system: input.system,
       prompt: input.prompt,
       output: Output.object({ schema }),

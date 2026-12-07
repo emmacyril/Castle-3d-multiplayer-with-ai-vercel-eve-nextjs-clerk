@@ -15,9 +15,11 @@
     "e2e": "playwright test e2e/public.spec.ts e2e/pro.spec.ts e2e/tutor.spec.ts",
     "e2e:auth": "playwright test",
     "convex": "convex dev",
-    "copy:stockfish": "node scripts/copy-stockfish.mjs"
+    "copy:stockfish": "node scripts/copy-stockfish.mjs",
+    "check:gemini": "node --env-file=.env.local scripts/check-gemini.mjs"
   },
   "dependencies": {
+    "@ai-sdk/google": "^4.0.67",
     "@ai-sdk/react": "^4.0.99",
     "@base-ui/react": "^1.8.0",
     "@clerk/nextjs": "^7.9.1",

@@ -4,7 +4,7 @@
 // The tutor route's whole security surface: signed in, Pro, a game the caller can
 // read, a ply that exists, a credential, and the per-game quota. Clerk's `auth()` and
 // both Convex calls are mocked; nothing here touches the network.
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { GameDoc, GameView } from "@/lib/types";
 
 const auth = vi.fn();
@@ -68,6 +68,9 @@ const VALID_BODY = {
   messages: [{ id: "m1", role: "user", parts: [{ type: "text", text: "What's the plan here?" }] }],
 };
 
+const savedProvider = process.env.AI_PROVIDER;
+const savedProMode = process.env.NEXT_PUBLIC_PRO_MODE;
+
 beforeEach(() => {
   vi.clearAllMocks();
   // The happy path, which each test then breaks in exactly one place.
@@ -75,7 +78,21 @@ beforeEach(() => {
   getAuthToken.mockResolvedValue("convex-token");
   fetchQuery.mockResolvedValue(gameView());
   fetchMutation.mockResolvedValue({ tutorTurnsUsed: 1, remaining: 39 });
+  // The guard needs SOME provider to have a credential. Which one is not what these
+  // tests are about (model.test.ts owns the exclusive-provider rules), so they pin
+  // the gateway branch and give it a key rather than inheriting whichever provider
+  // the developer's own .env.local happens to select.
+  process.env.AI_PROVIDER = "gateway";
   process.env.AI_GATEWAY_API_KEY = "test-key";
+  // Live billing unless a test says otherwise, so the entitlement is really checked.
+  delete process.env.NEXT_PUBLIC_PRO_MODE;
+});
+
+afterEach(() => {
+  if (savedProvider === undefined) delete process.env.AI_PROVIDER;
+  else process.env.AI_PROVIDER = savedProvider;
+  if (savedProMode === undefined) delete process.env.NEXT_PUBLIC_PRO_MODE;
+  else process.env.NEXT_PUBLIC_PRO_MODE = savedProMode;
 });
 
 describe("guardTutorRequest", () => {
@@ -147,7 +164,7 @@ describe("guardTutorRequest", () => {
     expect(fetchMutation).not.toHaveBeenCalled();
   });
 
-  test("503 tutor-unavailable with no gateway credential, before any turn is spent", async () => {
+  test("503 tutor-unavailable with no credential for the selected provider, before any turn is spent", async () => {
     delete process.env.AI_GATEWAY_API_KEY;
     const oidc = process.env.VERCEL_OIDC_TOKEN;
     delete process.env.VERCEL_OIDC_TOKEN;
@@ -160,6 +177,46 @@ describe("guardTutorRequest", () => {
     expect(fetchMutation).not.toHaveBeenCalled();
 
     if (oidc !== undefined) process.env.VERCEL_OIDC_TOKEN = oidc;
+  });
+
+  // NEXT_PUBLIC_PRO_MODE=test (src/lib/pro-mode.ts) skips the entitlement — and
+  // nothing else. These pin both halves of that sentence.
+  test("PRO_MODE=test lets a non-Pro member through the billing gate", async () => {
+    process.env.NEXT_PUBLIC_PRO_MODE = "test";
+    auth.mockResolvedValue({ userId: "user_1", has: () => false });
+
+    const result = await guardTutorRequest(post(VALID_BODY));
+    expect(result.ok).toBe(true);
+    // and the turn is still charged, so the 40-per-game cap is not bypassed with it
+    expect(fetchMutation).toHaveBeenCalled();
+  });
+
+  test("PRO_MODE=test still refuses anyone who is not signed in", async () => {
+    process.env.NEXT_PUBLIC_PRO_MODE = "test";
+    auth.mockResolvedValue({ userId: null, has: () => false });
+
+    expect(await guardTutorRequest(post(VALID_BODY))).toEqual({
+      ok: false,
+      status: 401,
+      error: "unauthorized",
+    });
+    expect(fetchMutation).not.toHaveBeenCalled();
+  });
+
+  test("PRO_MODE=test is ignored on a live Clerk instance", async () => {
+    const savedPk = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+    process.env.NEXT_PUBLIC_PRO_MODE = "test";
+    process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = "pk_live_abc";
+    auth.mockResolvedValue({ userId: "user_1", has: () => false });
+
+    expect(await guardTutorRequest(post(VALID_BODY))).toEqual({
+      ok: false,
+      status: 402,
+      error: "pro-required",
+    });
+
+    if (savedPk === undefined) delete process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
+    else process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = savedPk;
   });
 
   test("429 quota once Convex refuses with tutor-limit", async () => {

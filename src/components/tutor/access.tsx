@@ -2,11 +2,13 @@
 // src/components/tutor/access.tsx
 // Who may use the tutor. The real app answers from Clerk's session claims
 // (`has({ feature: "tutor" })`, docs/PRO_TUTOR.md §2); the dev harness answers from
-// a scenario. Server-side gating lives in the tutor route, never here — this only
-// decides which panel state to draw.
+// a scenario; and NEXT_PUBLIC_PRO_MODE=test answers "yes" to anyone signed in
+// (lib/pro-mode.ts). Server-side gating lives in the tutor route, never here — this
+// only decides which panel state to draw.
 import { useAuth } from "@clerk/nextjs";
 import { createContext, useContext } from "react";
 import { TUTOR_FEATURE } from "@/lib/constants";
+import { proBypassEnabled } from "@/lib/pro-mode";
 
 /**
  * Where the locked panel leaves the game id before it sends the member to `/pro`
@@ -67,6 +69,9 @@ function useClerkTutorAccess(): TutorAccess {
   const { isLoaded, isSignedIn, has } = useAuth();
   if (!isLoaded) return { hasTutor: undefined };
   if (!isSignedIn) return { hasTutor: false };
+  // NEXT_PUBLIC_PRO_MODE=test: the route skips the same check, so the panel must not
+  // draw a lock over a tutor that would actually answer. Still signed-in only.
+  if (proBypassEnabled()) return { hasTutor: true };
   return { hasTutor: has?.({ feature: TUTOR_FEATURE }) ?? undefined };
 }
 
